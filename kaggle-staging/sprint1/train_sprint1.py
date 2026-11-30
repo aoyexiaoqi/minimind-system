@@ -12,11 +12,11 @@ def log(msg):
     with open(LOG_PATH, 'a') as f:
         f.write(line + '\n')
 
-def save_resume(model, optimizer, step, mix_rng, cursor, loss_hist, phase, val_hist=None):
+def save_resume(model, optimizer, step, mix_rng, cursor, loss_hist, phase, val_hist=None, lr_state=None):
     os.makedirs(LOCAL_RESUME, exist_ok=True)
     state = {'step': step, 'phase': phase, 'spec': SPEC, 'model': model.state_dict(),
              'optimizer': optimizer.state_dict(), 'mix_rng': mix_rng.getstate(), 'cursor': cursor,
-             'loss_history': loss_hist, 'val_history': val_hist or [],
+             'loss_history': loss_hist, 'val_history': val_hist or [], 'lr_state': lr_state,
              'rng': {'python': random.getstate(), 'numpy': np.random.get_state(),
                      'torch': torch.get_rng_state(), 'cuda': torch.cuda.get_rng_state()}}
     atomic_torch_save(state, f'{LOCAL_RESUME}/step_{step}.pt')
@@ -67,6 +67,14 @@ def main():
     ap.add_argument('--mode', choices=['fresh', 'resume'], default='fresh')
     ap.add_argument('--max-steps', type=int, default=TOTAL_STEPS)
     ap.add_argument('--smoke', action='store_true')
+    # Sprint 2 continuation LR (A2): default 'sprint1' keeps the frozen
+    # Sprint 1 schedule (lr_at) untouched. 'continuation' = warmup -> cosine
+    # -> constant floor anchored at the resume step; 'constant' = fixed LR.
+    ap.add_argument('--lr-mode', choices=['sprint1', 'continuation', 'constant'], default='sprint1')
+    ap.add_argument('--lr-peak', type=float, default=1e-4)
+    ap.add_argument('--lr-floor', type=float, default=3e-5)
+    ap.add_argument('--lr-warmup', type=int, default=5)
+    ap.add_argument('--lr-cosine', type=int, default=25)
     args = ap.parse_args()
     torch.manual_seed(SEED); random.seed(SEED); np.random.seed(SEED)
     data = load_blocks(); anchors = load_anchors()
@@ -88,13 +96,27 @@ def main():
         random.setstate(st['rng']['python']); np.random.set_state(st['rng']['numpy'])
         torch.set_rng_state(st['rng']['torch']); torch.cuda.set_rng_state(st['rng']['cuda'])
         log(f'RESUMED from {path} at step {start_step}, cursor {cursor}')
+    # LR schedule state: anchored at this run's start step. A checkpoint that
+    # already carries an lr_state (mid-baton resume) restores it wholesale, so
+    # the original anchor survives and the LR trajectory is unchanged.
+    lr_state = lr_schedule_state(
+        mode=args.lr_mode, anchor_step=start_step,
+        warmup_steps=0 if args.lr_mode == 'constant' else args.lr_warmup,
+        cosine_steps=0 if args.lr_mode == 'constant' else args.lr_cosine,
+        peak=args.lr_floor if args.lr_mode == 'constant' else args.lr_peak,
+        floor=args.lr_floor)
+    if args.mode == 'resume' and st.get('lr_state'):
+        lr_state = st['lr_state']
+    if args.lr_mode != 'sprint1':
+        log(f'lr schedule: {lr_state}')
     model.train()
     max_steps = 5 if args.smoke else min(args.max_steps, TOTAL_STEPS)
     step_times = []; t_start = time.time()
     for step in range(start_step + 1, max_steps + 1):
-        lr = lr_at(step)
+        lr = lr_at_state(lr_state, step)
         for g in optimizer.param_groups:
             g['lr'] = lr
+        cursor_before = cursor
         idx, cursor = make_batch(data, anchors, mix_rng, cursor)
         t0 = time.time()
         optimizer.zero_grad(set_to_none=True)
@@ -112,7 +134,23 @@ def main():
         optimizer.step()
         dt = time.time() - t0
         step_times.append(dt)
-        loss_hist.append({'step': step, 'loss': round(tot_loss, 4), 'lr': lr})
+        # A7 logging: per-step record gains the pre-clip grad norm (the value
+        # clip_grad_norm_ returns is the total norm BEFORE clipping), the AMP
+        # scale (None: this script trains in pure bf16, no GradScaler), and --
+        # for anomalously high-loss steps -- the new-data cursor span the
+        # batch consumed, so hard data segments can be traced back. The script
+        # has no pre-existing high-loss threshold; flag at 3x the rolling
+        # median of all prior step losses (after a 20-step warmup).
+        rec = {'step': step, 'loss': round(tot_loss, 4), 'lr': lr,
+               'grad_norm_pre': round(float(gn), 4), 'amp_scale': None}
+        prev_losses = [h['loss'] for h in loss_hist]
+        if len(prev_losses) >= 20:
+            thr = 3.0 * float(np.median(prev_losses))
+            if tot_loss > thr:
+                rec['high_loss'] = {'cursor_lo': cursor_before, 'cursor_hi': cursor,
+                                    'threshold': round(thr, 4)}
+                log(f'HIGH LOSS step {step}: loss {tot_loss:.4f} > 3x rolling median {thr:.4f}; batch new-data cursor [{cursor_before}, {cursor})')
+        loss_hist.append(rec)
         if step % 10 == 0 or step <= 3:
             log(f"step {step}/{TOTAL_STEPS} loss {tot_loss:.4f} lr {lr:.2e} grad_norm {float(gn):.2f} {dt:.2f}s/step tok/s {TOKENS_PER_STEP/dt:.0f}")
         if step == 50:
@@ -126,7 +164,7 @@ def main():
             phase = 'trunk' if step <= TRUNK_STEPS else 'anneal'
             vl = eval_anchor(model, step, val_texts, val_hist)
             sha = save_package(model, step)
-            save_resume(model, optimizer, step, mix_rng, cursor, loss_hist, phase, val_hist)
+            save_resume(model, optimizer, step, mix_rng, cursor, loss_hist, phase, val_hist, lr_state)
             sync_s = sync_to_drive(step)
             json.dump(loss_hist, open(f'{ROOTW}/loss_history.json', 'w'))
             json.dump(val_hist, open(f'{ROOTW}/val_history.json', 'w'))
@@ -138,7 +176,7 @@ def main():
         phase = 'trunk' if max_steps <= TRUNK_STEPS else 'anneal'
         vl = eval_anchor(model, max_steps, val_texts, val_hist)
         sha = save_package(model, max_steps)
-        save_resume(model, optimizer, max_steps, mix_rng, cursor, loss_hist, phase, val_hist)
+        save_resume(model, optimizer, max_steps, mix_rng, cursor, loss_hist, phase, val_hist, lr_state)
         sync_s = sync_to_drive(max_steps)
         json.dump(val_hist, open(f'{ROOTW}/val_history.json', 'w'))
         log(f'FINAL CHECKPOINT step {max_steps} ({phase}) sha256 {sha} drive_sync {sync_s}s cursor {cursor}' + (f' val_loss {vl:.4f}' if vl is not None else ''))

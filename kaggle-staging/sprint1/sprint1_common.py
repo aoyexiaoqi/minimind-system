@@ -53,6 +53,45 @@ def lr_at(step):
     a = step - TRUNK_STEPS
     return LR_MIN_ANNEAL + 0.5 * (LR_MAX - LR_MIN_ANNEAL) * (1 + math.cos(math.pi * a / (TOTAL_STEPS - TRUNK_STEPS)))
 
+# --- Sprint 2 continuation LR schedule (A2 fix, 2026-11-30) -----------------
+# Baton 1 drove its continuation curve with an ad-hoc lambda whose cosine
+# argument wrapped around the decay span, so once the cosine reached the
+# floor it rose again every 50 steps and the run had to clamp it at runtime.
+# The frozen continuation curve is instead an explicit monotone piecewise
+# function of the absolute step (k = step - anchor_step):
+#   1 <= k <= warmup_steps             : linear floor -> peak
+#   warmup < k <= warmup + cosine_steps: cosine peak -> floor
+#   k > warmup + cosine_steps          : floor, constant, never rises again
+# warmup_steps = cosine_steps = 0 gives a constant LR (returns peak; set
+# peak == floor for a constant-floor run, e.g. the Sprint 2 baton-2 arms at
+# a constant 3e-05). The state is a plain dict so it can ride inside resume
+# checkpoints: a mid-baton resume restores the ORIGINAL anchor, keeping the
+# LR trajectory identical to an uninterrupted run.
+
+def lr_schedule_state(mode='sprint1', anchor_step=0, warmup_steps=0,
+                      cosine_steps=0, peak=LR_MAX, floor=LR_MIN_ANNEAL):
+    return {'mode': mode, 'anchor_step': int(anchor_step),
+            'warmup_steps': int(warmup_steps), 'cosine_steps': int(cosine_steps),
+            'peak': float(peak), 'floor': float(floor)}
+
+def lr_piecewise(step, state):
+    peak, floor = state['peak'], state['floor']
+    w, c = state['warmup_steps'], state['cosine_steps']
+    k = step - state['anchor_step']
+    if k <= 0:
+        return floor
+    if w > 0 and k <= w:
+        return floor + (peak - floor) * (k / w)
+    if c > 0 and k <= w + c:
+        a = k - w
+        return floor + 0.5 * (peak - floor) * (1 + math.cos(math.pi * a / c))
+    return floor if c > 0 else peak
+
+def lr_at_state(state, step):
+    if state is None or state.get('mode', 'sprint1') == 'sprint1':
+        return lr_at(step)
+    return lr_piecewise(step, state)
+
 def load_blocks():
     man = json.load(open(f'{DATA_DIR}/manifest.json'))
     arrs = [np.fromfile(f"{DATA_DIR}/{ch['file']}", dtype=np.uint16) for ch in man['chunks']]
